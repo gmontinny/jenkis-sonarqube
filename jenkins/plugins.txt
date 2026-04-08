@@ -1,0 +1,17 @@
+configuration-as-code
+workflow-aggregator
+pipeline-stage-view
+git
+github
+docker-workflow
+docker-plugin
+sonar
+credentials-binding
+job-dsl
+blueocean
+pipeline-utility-steps
+http_request
+generic-webhook-trigger
+ansicolor
+timestamper
+ws-cleanup

@@ -1,0 +1,8 @@
+# Dados persistentes (volumes Docker)
+data/
+
+# Arquivos temporários
+*.tmp
+*.log
+*.bak
+cookies.txt

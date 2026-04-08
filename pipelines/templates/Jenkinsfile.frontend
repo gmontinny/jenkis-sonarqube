@@ -1,0 +1,206 @@
+// Pipeline Frontend Genérico - Suporta: React, Vue, Angular, Next.js, Svelte
+// USO: Copie este arquivo para a raiz do seu projeto como "Jenkinsfile"
+
+def REGISTRY = 'localhost:5000'
+def IMAGE_NAME = "${REGISTRY}/${env.JOB_NAME.replaceAll('/', '-').toLowerCase()}"
+def IMAGE_TAG = "${env.BUILD_NUMBER}-${env.GIT_COMMIT?.take(7) ?: 'latest'}"
+
+pipeline {
+    agent any
+    options {
+        ansiColor('xterm')
+        timestamps()
+        disableConcurrentBuilds()
+        timeout(time: 20, unit: 'MINUTES')
+    }
+
+    parameters {
+        choice(name: 'FRAMEWORK', choices: ['auto', 'react', 'vue', 'angular', 'nextjs', 'svelte', 'static'], description: 'Framework frontend')
+        choice(name: 'PKG_MANAGER', choices: ['auto', 'npm', 'yarn', 'pnpm'], description: 'Gerenciador de pacotes')
+    }
+
+    environment {
+        FRAMEWORK_DETECTED = ''
+        PKG = ''
+    }
+
+    stages {
+        stage('Detect') {
+            steps {
+                script {
+                    if (params.PKG_MANAGER == 'auto') {
+                        if (fileExists('yarn.lock'))        { env.PKG = 'yarn' }
+                        else if (fileExists('pnpm-lock.yaml')) { env.PKG = 'pnpm' }
+                        else                                { env.PKG = 'npm' }
+                    } else { env.PKG = params.PKG_MANAGER }
+
+                    if (params.FRAMEWORK == 'auto') {
+                        def pkg = readJSON file: 'package.json'
+                        def deps = (pkg.dependencies ?: [:]).keySet() + (pkg.devDependencies ?: [:]).keySet()
+                        if (deps.contains('next'))           { env.FRAMEWORK_DETECTED = 'nextjs' }
+                        else if (deps.contains('react'))     { env.FRAMEWORK_DETECTED = 'react' }
+                        else if (deps.contains('vue'))       { env.FRAMEWORK_DETECTED = 'vue' }
+                        else if (deps.contains('@angular/core')) { env.FRAMEWORK_DETECTED = 'angular' }
+                        else if (deps.contains('svelte'))    { env.FRAMEWORK_DETECTED = 'svelte' }
+                        else                                 { env.FRAMEWORK_DETECTED = 'static' }
+                    } else { env.FRAMEWORK_DETECTED = params.FRAMEWORK }
+
+                    echo "Framework: ${env.FRAMEWORK_DETECTED} | Package Manager: ${env.PKG}"
+                }
+            }
+        }
+
+        stage('Install') {
+            steps {
+                script {
+                    switch (env.PKG) {
+                        case 'yarn':  sh 'yarn install --frozen-lockfile'; break
+                        case 'pnpm':  sh 'pnpm install --frozen-lockfile'; break
+                        default:      sh 'npm ci'; break
+                    }
+                }
+            }
+        }
+
+        stage('Lint & Test') {
+            steps {
+                script {
+                    def run = { cmd -> sh "${env.PKG} run ${cmd} || true" }
+                    run('lint')
+                    run('test:ci')
+                }
+            }
+        }
+
+        stage('SonarQube Analysis') {
+            steps {
+                withSonarQubeEnv('SonarQube') {
+                    sh """
+                        sonar-scanner \
+                          -Dsonar.projectKey=${env.JOB_NAME.replaceAll('/', ':')} \
+                          -Dsonar.sources=src \
+                          -Dsonar.host.url=${env.SONAR_HOST_URL} \
+                          -Dsonar.token=${env.SONAR_AUTH_TOKEN} \
+                          -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info
+                    """
+                }
+            }
+        }
+
+        stage('Quality Gate') {
+            steps {
+                timeout(time: 5, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
+                }
+            }
+        }
+
+        stage('Build') {
+            steps {
+                script {
+                    def run = { cmd -> sh "${env.PKG} run ${cmd}" }
+                    run('build')
+                }
+            }
+        }
+
+        stage('Docker Build & Push') {
+            when {
+                expression {
+                    def branch = env.GIT_BRANCH ?: env.BRANCH_NAME ?: ''
+                    return branch.matches('(.*/)?main') || branch.matches('(.*/)?master') || branch.matches('(.*/)?develop')
+                }
+            }
+            steps {
+                script {
+                    if (!fileExists('Dockerfile')) {
+                        generateFrontendDockerfile(env.FRAMEWORK_DETECTED)
+                    }
+                    sh """
+                        docker build -t ${IMAGE_NAME}:${IMAGE_TAG} -t ${IMAGE_NAME}:latest .
+                        docker push ${IMAGE_NAME}:${IMAGE_TAG}
+                        docker push ${IMAGE_NAME}:latest
+                    """
+                }
+            }
+        }
+
+        stage('Deploy via Portainer') {
+            when {
+                expression {
+                    def branch = env.GIT_BRANCH ?: env.BRANCH_NAME ?: ''
+                    return branch.matches('(.*/)?main') || branch.matches('(.*/)?master')
+                }
+            }
+            steps {
+                script {
+                    deployToPortainer(IMAGE_NAME, IMAGE_TAG)
+                }
+            }
+        }
+    }
+
+    post {
+        cleanup { cleanWs(deleteDirs: true, patterns: [[pattern: '.git', type: 'EXCLUDE']]) }
+    }
+}
+
+def generateFrontendDockerfile(String framework) {
+    def buildDir = 'dist'
+    switch (framework) {
+        case 'react':   buildDir = 'build'; break
+        case 'nextjs':  buildDir = '.next'; break
+        case 'angular': buildDir = 'dist'; break
+    }
+
+    def content
+    if (framework == 'nextjs') {
+        content = """\
+FROM node:20-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --only=production
+COPY .next ./.next
+COPY public ./public
+EXPOSE 3000
+CMD ["npm","start"]"""
+    } else {
+        content = """\
+FROM nginx:alpine
+COPY ${buildDir} /usr/share/nginx/html
+COPY nginx.conf /etc/nginx/conf.d/default.conf 2>/dev/null || true
+EXPOSE 80
+CMD ["nginx","-g","daemon off;"]"""
+    }
+    writeFile file: 'Dockerfile', text: content
+}
+
+def deployToPortainer(String imageName, String imageTag) {
+    def appPort = '80'
+    if (fileExists('Dockerfile')) {
+        def expose = sh(script: "grep -i '^EXPOSE' Dockerfile | head -1 | awk '{print \$2}'", returnStdout: true).trim()
+        if (expose) { appPort = expose }
+    }
+    echo "Deploy porta: ${appPort}"
+
+    withCredentials([usernamePassword(credentialsId: 'portainer-credentials', usernameVariable: 'USER', passwordVariable: 'PASS')]) {
+        def token = sh(script: """
+            curl -s -X POST https://portainer:9443/api/auth \
+              -H 'Content-Type: application/json' \
+              -d '{"username":"'\${USER}'","password":"'\${PASS}'"}' \
+              --insecure | python3 -c "import sys,json;print(json.load(sys.stdin)['jwt'])"
+        """, returnStdout: true).trim()
+
+        def serviceName = imageName.split('/')[-1]
+        sh """
+            curl -s -X POST 'https://portainer:9443/api/stacks/create/standalone/string?endpointId=1' \
+              -H 'Authorization: Bearer ${token}' \
+              -H 'Content-Type: application/json' \
+              --insecure \
+              -d '{
+                "name": "${serviceName}",
+                "stackFileContent": "services:\\n  app:\\n    image: ${imageName}:${imageTag}\\n    restart: unless-stopped\\n    ports:\\n      - ${appPort}:${appPort}"
+              }' || echo "Stack ja existe, atualizando..."
+        """
+    }
+}

@@ -1,0 +1,55 @@
+jenkins:
+  systemMessage: "CI/CD Automatizado - Jenkins + SonarQube + Registry + Portainer"
+  numExecutors: 4
+  securityRealm:
+    local:
+      allowsSignup: false
+      users:
+        - id: "${JENKINS_ADMIN_USER}"
+          password: "${JENKINS_ADMIN_PASSWORD}"
+  authorizationStrategy:
+    loggedInUsersCanDoAnything:
+      allowAnonymousRead: false
+
+unclassified:
+  location:
+    url: "${JENKINS_URL}"
+  sonarGlobalConfiguration:
+    buildWrapperEnabled: true
+    installations:
+      - name: "SonarQube"
+        serverUrl: "http://sonarqube:9000"
+        credentialsId: "sonar-token"
+        triggers:
+          skipScmCause: false
+          skipUpstreamCause: false
+
+credentials:
+  system:
+    domainCredentials:
+      - credentials:
+          - string:
+              scope: GLOBAL
+              id: "sonar-token"
+              secret: "${SONAR_TOKEN}"
+              description: "SonarQube Auth Token"
+          - string:
+              scope: GLOBAL
+              id: "registry-url"
+              secret: "${REGISTRY_URL}"
+              description: "Docker Registry URL"
+          - usernamePassword:
+              scope: GLOBAL
+              id: "portainer-credentials"
+              username: "admin"
+              password: "${PORTAINER_ADMIN_PASSWORD}"
+              description: "Portainer API Credentials"
+
+jobs:
+  - script: |
+      folder('backend') {
+        description('Projetos Backend')
+      }
+      folder('frontend') {
+        description('Projetos Frontend')
+      }
